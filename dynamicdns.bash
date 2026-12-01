@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # This script updates a DNS A record hosted by Dreamhost to your current IP
-# address via the Dreamhost API.
+# address via the Dreamhost v1 REST API.
 #
 # =============================================================================
 #
@@ -13,9 +13,11 @@
 
 CONFIG_DIR="${XDG_CONFIG_HOME:=$HOME/.config}/dreamhost-dynamicdns" && mkdir -p "$CONFIG_DIR" && chmod 0700 "$CONFIG_DIR"
 CONFIG_FILE="$CONFIG_DIR/config.sh"
-#Default to IPV4
+# Default to IPv4
 IP_TYPE="A"
 IP4_ONLY="false"
+
+API_BASE="https://api.dreamhost.com/v1"
 
 if [ -f "$HOME/.config/dynamicdns" ]; then
   echo "Migrating to new config location."
@@ -23,7 +25,7 @@ if [ -f "$HOME/.config/dynamicdns" ]; then
 fi
 
 function usage {
-  echo 'usage:  ' "$(basename "$0")" '[-Sdvlh46][-k API Key] [-r Record] [-i New IP Address] [-L Logging (true/false)]'
+  echo 'usage:  ' "$(basename "$0")" '[-Sdvlh46][-k API Key] [-D Domain] [-r Record] [-i New IP Address] [-L Logging (true/false)]'
 }
 
 function help {
@@ -46,10 +48,15 @@ function help {
     -l Enable list-only mode, showing only current value returned by the Dreamhost API.
 
     -k API Key
-    Dreamhost API Key with dns-list_records, dns-remove_record, and dns-add_record permissions.
+    Dreamhost API Key with dns:read and dns:write permissions.
+
+    -D Domain
+    The DNS zone domain (e.g. example.com). The record name (-r) must be
+    relative to this domain.
 
     -r Record
-    The DNS Record to be updated.
+    The DNS record name to update, relative to the domain (e.g. "home" for
+    home.example.com, or "@" for the zone apex).
 
     -i IP Address
     Specify the IPv4 Address to update the Record to.
@@ -72,7 +79,7 @@ function is_ipv6 {
     [[ $1 =~ ^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}$ ]]
 }
 
-# Function to get IP from a given service and regex pattern
+# Function to get IP from a given service and DNS resolver
 function get_ip {
   local this_IPV=$1
   local this_IP_TYPE
@@ -97,12 +104,13 @@ function get_ip {
     myip.opendns.com:resolver4.opendns.com:$this_IP_TYPE
   "
 
+  local IP=""
   for ENTRY in $RESOLVERS; do
     IFS=':' read -r OWN_HOSTNAME RESOLVER DNS_RECORD <<< "$ENTRY"
     if [ "$VERBOSE" = "true" ]; then
-      echo "Running: dig -$this_IPV +short" "$DNS_RECORD" "$OWN_HOSTNAME" @"$RESOLVER" >&2
+      echo "Running: dig -$this_IPV +short $DNS_RECORD $OWN_HOSTNAME @$RESOLVER" >&2
     fi
-    if IP=$(dig -"$this_IPV" +short "$DNS_RECORD" "$OWN_HOSTNAME" @"$RESOLVER"); then
+    if IP=$(dig -"$this_IPV" +short "$DNS_RECORD" "$OWN_HOSTNAME" @"$RESOLVER" 2>/dev/null) && [ -n "$IP" ]; then
       break
     fi
     logStatus "notice" "Failed to obtain current IP$this_IPV address using $RESOLVER"
@@ -120,21 +128,26 @@ function createConfigurationFile {
 # Dreamhost Dynamic DNS Updater Configuration file.  This file
 # allows you to set the basic parameters to update Dreamhost
 # dynamic dns without command line options.
-# There are three basic parameters:
+# There are four basic parameters:
 #
 # KEY
 # This parameter is your Dreamhost API Key.  The parameter should
-# be specified as a STRING.  Your API KEY must be given the the
-# following permissions in the Dreamhost webpanel:
-# - dns-list_records
-# - dns-remove_record
-# - dns-add_record
+# be specified as a STRING.  Your API KEY must be granted the following
+# permissions in the Dreamhost webpanel:
+# - dns:read
+# - dns:write
 
 KEY=
 
+# DOMAIN
+# The DNS zone that contains the record you wish to update
+# (e.g. example.com).
+
+DOMAIN=
+
 # RECORD
-# This parameter specifies which DNS A record you wish to update
-# with this script.
+# The DNS record name relative to DOMAIN (e.g. "home" for home.example.com,
+# or "@" for the zone apex).
 
 RECORD=
 
@@ -162,7 +175,7 @@ function logStatus {
       logger -p syslog.alert -t "$(basename "$0")" "$MESSAGE"
     fi
   fi
-  if [ $VERBOSE = "true" ]; then
+  if [ "$VERBOSE" = "true" ]; then
     echo "$(basename "$0")" "$MESSAGE"
   fi
   return 0
@@ -171,31 +184,192 @@ function logStatus {
 function saveConfiguration {
   if [ -n "$1" ]; then
     sed -i -e "s/^KEY=.*$/KEY=$1/" "$CONFIG_FILE"
-    if [ $VERBOSE = "true" ]; then
+    if [ "$VERBOSE" = "true" ]; then
       echo "Saving KEY to configuration file"
     fi
   fi
 
   if [ -n "$2" ]; then
-    sed -i -e "s/^RECORD=.*$/RECORD=$2/" "$CONFIG_FILE"
-    if [ $VERBOSE = "true" ]; then
+    sed -i -e "s/^DOMAIN=.*$/DOMAIN=$2/" "$CONFIG_FILE"
+    if [ "$VERBOSE" = "true" ]; then
+      echo "Saving DOMAIN to configuration file"
+    fi
+  fi
+
+  if [ -n "$3" ]; then
+    sed -i -e "s/^RECORD=.*$/RECORD=$3/" "$CONFIG_FILE"
+    if [ "$VERBOSE" = "true" ]; then
       echo "Saving RECORD to configuration file"
     fi
-
   fi
-  if [ -n "$3" ]; then
-    sed -i -e "s/^LOGGING=.*$/LOGGING=$3/" "$CONFIG_FILE"
-    if [ $VERBOSE = "true" ]; then
+
+  if [ -n "$4" ]; then
+    sed -i -e "s/^LOGGING=.*$/LOGGING=$4/" "$CONFIG_FILE"
+    if [ "$VERBOSE" = "true" ]; then
       echo "Saving LOGGING to configuration file"
     fi
   fi
   return 0
 }
 
+# Make an authenticated API request using curl or wget.
+# Usage: apiRequest METHOD PATH [JSON_BODY]
+# Outputs the response body to stdout; returns the HTTP status code via $API_HTTP_STATUS.
+# No external tools (mktemp, cat, rm) are used.
+API_HTTP_STATUS=""
+function apiRequest {
+  local METHOD=$1
+  local REQPATH=$2
+  local BODY=${3:-}
+  local URL="$API_BASE$REQPATH"
+
+  if [ "$VERBOSE" = "true" ]; then
+    printf 'API %s %s\n' "$METHOD" "$URL" >&2
+    [ -n "$BODY" ] && printf 'Body: %s\n' "$BODY" >&2
+  fi
+
+  local RAW HTTP_STATUS RESPONSE
+  if [ "$POSTPROCESS" = "curl" ]; then
+    # -w appends the 3-digit HTTP status after a sentinel we can split on.
+    # Using a sentinel avoids ambiguity with newlines in the JSON body.
+    local SENTINEL="---HTTP_STATUS---"
+    if [ -n "$BODY" ]; then
+      RAW=$("$POSTPROCESS_BIN" -s -w "${SENTINEL}%{http_code}" -X "$METHOD" \
+        -H "Authorization: Bearer $KEY" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json" \
+        --data "$BODY" \
+        "$URL")
+    else
+      RAW=$("$POSTPROCESS_BIN" -s -w "${SENTINEL}%{http_code}" -X "$METHOD" \
+        -H "Authorization: Bearer $KEY" \
+        -H "Accept: application/json" \
+        "$URL")
+    fi
+    HTTP_STATUS="${RAW##*${SENTINEL}}"
+    RESPONSE="${RAW%${SENTINEL}*}"
+  elif [ "$POSTPROCESS" = "wget" ]; then
+    # wget --server-response writes headers to stderr.
+    # Run twice: once to capture headers (and status), once for the body.
+    local WGET_HEADERS
+    if [ -n "$BODY" ]; then
+      WGET_HEADERS=$("$POSTPROCESS_BIN" -O /dev/null -q \
+        --server-response \
+        --method="$METHOD" \
+        --header="Authorization: Bearer $KEY" \
+        --header="Content-Type: application/json" \
+        --header="Accept: application/json" \
+        --body-data="$BODY" \
+        "$URL" 2>&1)
+      RESPONSE=$("$POSTPROCESS_BIN" -O- -q \
+        --method="$METHOD" \
+        --header="Authorization: Bearer $KEY" \
+        --header="Content-Type: application/json" \
+        --header="Accept: application/json" \
+        --body-data="$BODY" \
+        "$URL" 2>/dev/null)
+    else
+      WGET_HEADERS=$("$POSTPROCESS_BIN" -O /dev/null -q \
+        --server-response \
+        --method="$METHOD" \
+        --header="Authorization: Bearer $KEY" \
+        --header="Accept: application/json" \
+        "$URL" 2>&1)
+      RESPONSE=$("$POSTPROCESS_BIN" -O- -q \
+        --method="$METHOD" \
+        --header="Authorization: Bearer $KEY" \
+        --header="Accept: application/json" \
+        "$URL" 2>/dev/null)
+    fi
+    HTTP_STATUS=$(printf '%s' "$WGET_HEADERS" \
+      | grep -o 'HTTP/[0-9.]* [0-9]*' | tail -1 | grep -o '[0-9]*$')
+  else
+    logStatus "error" "Missing Dependency -- wget or curl"
+    exit 1
+  fi
+
+  API_HTTP_STATUS="$HTTP_STATUS"
+  printf '%s\n' "$RESPONSE"
+}
+
+# Poll a task until it reaches a terminal state or times out.
+# Usage: waitForTask TASK_ID
+# Returns 0 on success, 1 on failure/timeout.
+function waitForTask {
+  local TASK_ID=$1
+  local ATTEMPTS=0
+  local MAX_ATTEMPTS=30
+  local SLEEP_SECS=2
+
+  while [ $ATTEMPTS -lt $MAX_ATTEMPTS ]; do
+    local TASK_RESP
+    TASK_RESP=$(apiRequest GET "/tasks/$TASK_ID")
+    local STATUS
+    STATUS=$(echo "$TASK_RESP" | grep -o '"status":"[^"]*"' | head -1 | sed 's/"status":"//;s/"//')
+
+    if [ "$VERBOSE" = "true" ]; then
+      printf 'Task %s status: %s\n' "$TASK_ID" "$STATUS" >&2
+    fi
+
+    case "$STATUS" in
+      success)
+        return 0
+        ;;
+      failure|died|killed|canceled)
+        logStatus "error" "Task $TASK_ID ended with status: $STATUS"
+        return 1
+        ;;
+      scheduled|running)
+        sleep $SLEEP_SECS
+        ATTEMPTS=$((ATTEMPTS + 1))
+        ;;
+      *)
+        logStatus "error" "Task $TASK_ID returned unexpected status: $STATUS"
+        return 1
+        ;;
+    esac
+  done
+
+  logStatus "error" "Timed out waiting for task $TASK_ID"
+  return 1
+}
+
+# List the current DNS record for $DOMAIN / $RECORD of type $IP_TYPE.
+# Outputs the full record JSON object to stdout (the first match).
+function listRecord {
+  local KEY=$1
+  local DOMAIN=$2
+  local RECORD=$3
+
+  local LIST_RESP
+  LIST_RESP=$(apiRequest GET "/dns/$DOMAIN?name=$(printf '%s' "$RECORD" | sed 's/@/%40/g')&type=$IP_TYPE")
+
+  if [ "$API_HTTP_STATUS" != "200" ]; then
+    logStatus "notice" "Error listing records (HTTP $API_HTTP_STATUS): $LIST_RESP"
+    return 1
+  fi
+
+  # Extract the first record matching name and type from the data array.
+  # The API returns JSON; use grep/sed for lightweight parsing.
+  local RECORD_JSON
+  RECORD_JSON=$(echo "$LIST_RESP" | grep -o '"name":"'"$RECORD"'"[^}]*"type":"'"$IP_TYPE"'"[^}]*}' | head -1)
+  if [ -z "$RECORD_JSON" ]; then
+    # Try alternate field order
+    RECORD_JSON=$(echo "$LIST_RESP" | grep -o '{[^}]*"type":"'"$IP_TYPE"'"[^}]*"name":"'"$RECORD"'"[^}]*}' | head -1)
+  fi
+
+  printf '%s\n' "$RECORD_JSON"
+}
+
+# Extract the value field from a record JSON blob.
+function extractValue {
+  echo "$1" | grep -o '"value":"[^"]*"' | head -1 | sed 's/"value":"//;s/"//'
+}
+
 VERBOSE="false"
 LISTONLY="false"
-#Get Command Line Options
-while getopts "L:i:k:r:Sdvhl46" OPTS
+# Get Command Line Options
+while getopts "L:i:k:D:r:Sdvhl46" OPTS
 do
   case $OPTS in
     L)
@@ -205,7 +379,6 @@ do
       usage
       exit 1
     fi
-
     OPTLOGGING=$OPTARG
     ;;
 
@@ -235,13 +408,16 @@ do
     LISTONLY="true"
     ;;
 
+    D)
+    OPTDOMAIN=$OPTARG
+    ;;
+
     r)
     OPTRECORD=$OPTARG
     ;;
 
     i)
-    if [[ $OPTARG =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]];
-    then
+    if [[ $OPTARG =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
       OPTIP=$OPTARG
     else
       echo "$(basename "$0")" " Invalid Parameters -- i"
@@ -266,8 +442,7 @@ do
   esac
 done
 
-#Check for Configuration File
-
+# Check for Configuration File
 if [ ! -f "$CONFIG_FILE" ]; then
   logStatus "notice" "Configuration File Not Found. Creating new configuration file."
   createConfigurationFile
@@ -277,37 +452,37 @@ fi
 # shellcheck disable=SC1090
 source "$CONFIG_FILE"
 
-# check for dependencies, if wget not available, test for curl, set variable to be used to test this later
-if command -v wget >/dev/null 2>&1; then
-  POSTPROCESS="wget"
-
-elif command -v curl >/dev/null 2>&1; then
+# Check for dependencies: prefer curl, fall back to wget.
+# Store the full path so the correct binary is used even in restricted environments.
+if POSTPROCESS_BIN=$(command -v curl 2>/dev/null); then
   POSTPROCESS="curl"
-
+elif POSTPROCESS_BIN=$(command -v wget 2>/dev/null); then
+  POSTPROCESS="wget"
 else
-  echo "$(basename "$0")" "ERROR: Missing dependency -- wget or curl"
-  logStatus "error" "Missing Dependency -- wget or curl"
+  echo "$(basename "$0")" "ERROR: Missing dependency -- curl or wget"
+  logStatus "error" "Missing Dependency -- curl or wget"
   exit 1
 fi
-if [ $VERBOSE = "true" ]; then
-  echo "Post process set to: $POSTPROCESS"
+if [ "$VERBOSE" = "true" ]; then
+  echo "HTTP client: $POSTPROCESS ($POSTPROCESS_BIN)"
 fi
 
-OS_PREREQS=(uuidgen grep awk sed dig)
+OS_PREREQS=(grep sed dig)
 
 NOT_FOUND=()
 for cmd in "${OS_PREREQS[@]}"; do
-  if [ ! "$(which "$cmd")" ]; then
+  if ! command -v "$cmd" >/dev/null 2>&1; then
     NOT_FOUND+=("$cmd")
   fi
 done
 
 if [ ${#NOT_FOUND[@]} -gt 0 ]; then
-  echo "$(basename "$0")" "ERROR: Missing Depenencies: ${NOT_FOUND[*]}"
+  echo "$(basename "$0")" "ERROR: Missing Dependencies: ${NOT_FOUND[*]}"
   logStatus "error" "Missing Dependencies: ${NOT_FOUND[*]}"
   exit 1
 fi
 
+# Resolve KEY
 if [ -z "$OPTKEY" ]; then
   if [ -z "$KEY" ]; then
     echo "$(basename "$0")" ": missing parameter -- KEY"
@@ -315,41 +490,72 @@ if [ -z "$OPTKEY" ]; then
     usage
     exit 1
   fi
-else KEY="$OPTKEY"
+else
+  KEY="$OPTKEY"
 fi
 
+# Resolve DOMAIN
+if [ -z "$OPTDOMAIN" ]; then
+  if [ -z "$DOMAIN" ]; then
+    echo "$(basename "$0")" ": missing parameter -- DOMAIN"
+    logStatus "error" "Missing Parameter -- DOMAIN"
+    usage
+    exit 1
+  fi
+else
+  DOMAIN="$OPTDOMAIN"
+fi
+
+# Resolve RECORD
 if [ -z "$OPTRECORD" ]; then
   if [ -z "$RECORD" ]; then
     echo "$(basename "$0")" ": missing parameter -- RECORD"
     logStatus "error" "Missing Parameter -- RECORD"
     usage
-   exit 1
+    exit 1
   fi
-else RECORD="$OPTRECORD"
+else
+  RECORD="$OPTRECORD"
 fi
 
-if [ $VERBOSE = "true" ]; then
+# If RECORD equals DOMAIN (or DOMAIN with trailing dot), the user has set it
+# to the FQDN instead of the relative name. Correct it to "@" for the zone apex.
+DOMAIN_NODOT="${DOMAIN%.}"
+RECORD_NODOT="${RECORD%.}"
+if [ "$RECORD_NODOT" = "$DOMAIN_NODOT" ]; then
+  if [ "$VERBOSE" = "true" ]; then
+    echo "RECORD '$RECORD' matches DOMAIN '$DOMAIN' — using '@' for zone apex" >&2
+  fi
+  RECORD="@"
+# If RECORD ends with ".$DOMAIN", strip the domain suffix to make it relative.
+elif [[ "$RECORD_NODOT" == *".$DOMAIN_NODOT" ]]; then
+  RECORD="${RECORD_NODOT%.$DOMAIN_NODOT}"
+  if [ "$VERBOSE" = "true" ]; then
+    echo "RECORD was a FQDN — using relative name '$RECORD'" >&2
+  fi
+fi
+
+if [ "$VERBOSE" = "true" ]; then
   echo "Using API Key: $KEY"
-  echo "Updating RECORD: $RECORD"
+  echo "Updating domain: $DOMAIN  record: $RECORD"
 fi
 
 if [ "$SAVE" == "true" ] || [ "$SAVEONLY" == "true" ]; then
-  saveConfiguration "$OPTKEY" "$OPTRECORD" "$OPTLOGGING"
+  saveConfiguration "$OPTKEY" "$OPTDOMAIN" "$OPTRECORD" "$OPTLOGGING"
 fi
 
 if [ "$SAVEONLY" == "true" ]; then
-  if [ $VERBOSE = "true" ]; then
+  if [ "$VERBOSE" = "true" ]; then
     echo "Saving Configuration File and Exiting"
   fi
   exit 0
 fi
 
+# Determine the target IP address
 if [ -z "$OPTIP" ]; then
-  #Test for IP4 first unless the -6 flag is set (IPV6 only)
   if [[ $IP_TYPE == "A" ]]; then
     IP=$(get_ip 4)
     if ! is_ipv4 "$IP"; then
-      #fallback to IP6? 
       if [[ "$IP4_ONLY" == "true" ]]; then
         logStatus "error" "Failed to obtain current IPv4 address. No fallback to IPv6"
         exit 3
@@ -370,212 +576,91 @@ if [ -z "$OPTIP" ]; then
       exit 3
     fi
   fi
-  if [ $VERBOSE = "true" ]; then
+  if [ "$VERBOSE" = "true" ]; then
     echo "Found current public IP: $IP" >&2
   fi
 else
   IP="$OPTIP"
 fi
 
-function findCurrentRecord {
-  local cleaned_record=$1
-  local list_resp=$2
-  local this_ip_type=$3
-  local this_current_record
-  if [[ $this_ip_type == "A" ]]; then
-    this_current_record=$(echo "$list_resp" | grep -E -o "\s$cleaned_record\s+$this_ip_type\s+[0-9]{1,3}.[0-9]{1,3}.[0-9]{1,3}.[0-9]{1,3}")
-  else
-    this_current_record=$(echo "$list_resp" | grep "\s$cleaned_record\s$this_ip_type\n")
-  fi
-  #Return the current record
-  printf '%s\n' "$this_current_record"
-}
-
-function submitApiRequest {
-  local KEY=$1
-  local CMD=$2
-  local ARGS=$3
-
-  if [ $VERBOSE = "true" ]; then
-    #Only print to stderr since stdout here is parsed by calling functions.
-    printf 'In submitApiRequest: CMD=%s\n' "$CMD" >&2
-  fi
-  # Send request
-  local RESPONSE
-  if [ $POSTPROCESS = "wget" ]; then
-    if [ $VERBOSE = "true" ]; then
-      #Only print to stderr since stdout here is parsed by calling functions.
-      printf 'In submitApiRequest: wget -O- -q https://api.dreamhost.com --post-data "key=%s&unique_id=%s&cmd=%s&%s\n' "$KEY" "$(uuidgen)" "$CMD" "$ARGS" >&2
-    fi
-    RESPONSE=$(wget -O- -q https://api.dreamhost.com/ \
-      --post-data "key=$KEY&unique_id=$(uuidgen)&cmd=$CMD&$ARGS" )
-  elif [ $POSTPROCESS = "curl" ]; then
-    RESPONSE=$(curl -s --data "key=$KEY&unique_id=$(uuidgen)&cmd=$CMD&$ARGS" https://api.dreamhost.com/)
-  else
-    logStatus "error" "Missing Dependency -- wget or curl"
-    exit 1
-  fi
-  local RC=$?
-
-  # Output Response
-  printf '%s\n' "$RESPONSE"
-
-  if [ $RC -ne 0 ]; then
-    logStatus "notice" "API Request Failed"
-    return $?
-  fi
-
-  # If "success" is not the response, then the request failed. Return the following
-  echo "$RESPONSE" | grep -q "^success$"
-}
-
-function listRecord {
-  local KEY=$1
-  local RECORD=$2
-
-  # See whether there is already a record for this domain
-  # Note: If in double quotes don't escape ampersandi (e.g. "a=b&", if out of quotes do (e.g. a=b\&)
-
-  local LIST_RESP
-  if ! LIST_RESP=$(submitApiRequest "$KEY" dns-list_records type=$IP_TYPE\&editable=1); then
-    logStatus "notice" "Error Listing Records: $LIST_RESP"
-    return 1
-  fi
-
-  local CLEANED_RECORD
-  CLEANED_RECORD=$(echo "$RECORD" | sed "s/[*]/[*]/g ; s/[.]/[.]/g ")
-
-  local CURRENT_RECORD
-  CURRENT_RECORD=$(findCurrentRecord "$CLEANED_RECORD" "$LIST_RESP" "$IP_TYPE")
-  if [ $VERBOSE = "true" ]; then
-    #print to stderr
-    printf 'Current Record: %s\n' "$CURRENT_RECORD" >&2
-  fi
-  if [[ "$CURRENT_RECORD" == "" ]]; then
-    logStatus "error" "Record '$CLEANED_RECORD' not found"
-    return 0
-  fi
-
-  echo "Found current record: $CURRENT_RECORD"
-  return 0
-}
-
-function deleteRecord {
-  local KEY=$1
-  local RECORD=$2
-  local NEW_VALUE=$3
-  if [ $VERBOSE = "true" ]; then
-    echo "In deleteRecord: RECORD=$RECORD"
-    echo "In deleteRecord: NEW_VALUE=$NEW_VALUE"
-  fi
-
-  # See whether there is already a record for this domain
-
-  local LIST_RESP
-  if ! LIST_RESP=$(submitApiRequest "$KEY" dns-list_records type=$IP_TYPE\&editable=1); then
-    logStatus "notice" "Error Listing Records: $LIST_RESP"
-    return 1
-  fi
-
-  local CLEANED_RECORD
-  CLEANED_RECORD=$(echo "$RECORD" | sed "s/[*]/[*]/g ; s/[.]/[.]/g ")
-  if [ $VERBOSE = "true" ]; then
-    #print to stderr
-    printf 'Cleaned Record: %s\n' "$CLEANED_RECORD" >&2
-  fi
-
-  local CURRENT_RECORD
-  CURRENT_RECORD=$(findCurrentRecord "$CLEANED_RECORD" "$LIST_RESP" "$IP_TYPE")
-  if [ $VERBOSE = "true" ]; then
-    #print to stderr
-    printf 'Current Record: %s\n' "$CURRENT_RECORD" >&2
-  fi
-  if [[ "$CURRENT_RECORD" == "" ]]; then
-    logStatus "error" "Record not found"
-    return 0
-  fi
-  if [ $VERBOSE = "true" ]; then
-    #print to stderr
-    printf 'Current Record: %s\n' "$CURRENT_RECORD" >&2
-  fi
-
-  local OLD_VALUE
-  OLD_VALUE=$(echo "$CURRENT_RECORD" | awk '{print $3 }')
-
-  if [ "$OLD_VALUE" == "$NEW_VALUE" ]; then
-    # The current record is up to date, so we don't need to do anything
-    return 255
-  fi
-
-  # We need to remove the existing record to continue
-
-  if [ $VERBOSE = "true" ]; then
-    #Only print to stderr since this function's stdout value is used.
-    printf 'About to delete Old Value: %s\n' "$OLD_VALUE" >&2
-  fi
-  if ! submitApiRequest "$KEY" dns-remove_record "record=$RECORD&type=$IP_TYPE&value=$OLD_VALUE"; then
-    logStatus "error" "Unable to Remove Existing Record"
-    printf 'Error: Unable to Remove Old Value: %s\n' "$OLD_VALUE" >&2
-    return 2
-  else
-    return 0
-  fi
-}
-
-function addRecord {
-  local KEY=$1
-  local RECORD=$2
-  local IP=$3
-
-  #the return value from submitApiRequest is the return value here
-  submitApiRequest "$KEY" \
-                   dns-add_record \
-                   "record=$RECORD&type=$IP_TYPE&value=$IP"
-}
-
 # -------------------------------
 # Main execution
+
+CURRENT_RECORD_JSON=$(listRecord "$KEY" "$DOMAIN" "$RECORD")
+
 if [ "$LISTONLY" == "true" ]; then
-
-  # We're just getting the current record
-
-  if ! listRecord "$KEY" "$RECORD"; then
-    # Something is wrong
-    logStatus "error" "ERROR $?"
-    exit $?
+  if [ -z "$CURRENT_RECORD_JSON" ]; then
+    echo "No $IP_TYPE record found for $RECORD in $DOMAIN"
+    logStatus "error" "Record '$RECORD' not found in domain '$DOMAIN'"
+    exit 1
   fi
-
-else
-
-  # We're updating the record
-
-  # Delete any existing record for this domain
-  deleteRecord "$KEY" "$RECORD" "$IP"
-  DELETE_STATUS=$?
-
-  if [ $DELETE_STATUS -eq 255 ]; then
-    logStatus "notice" "Record up to date"
-    exit 0
-  fi
-
-  if [ $DELETE_STATUS -ne 0 ]; then
-    # Something is wrong
-    logStatus "error" "ERROR $DELETE_STATUS"
-    exit $DELETE_STATUS
-  fi
-
-  # Add the new record
-
-  if ! addRecord "$KEY" "$RECORD" "$IP"; then
-    logStatus "alert" "Failed to add new record"
-    # In this case, if we have deleted the record, then you will no longer
-    # have a DNS record for this domain.
-    exit 4
-  else
-    logStatus "notice" "Record updated succesfully"
-  fi
-
+  CURRENT_VALUE=$(extractValue "$CURRENT_RECORD_JSON")
+  echo "Current record: $RECORD.$DOMAIN $IP_TYPE $CURRENT_VALUE"
+  exit 0
 fi
+
+# Updating the record
+if [ -z "$CURRENT_RECORD_JSON" ]; then
+  # No existing record — create one
+  if [ "$VERBOSE" = "true" ]; then
+    echo "No existing record found. Creating $RECORD.$DOMAIN $IP_TYPE $IP" >&2
+  fi
+
+  if [[ "$IP_TYPE" == "A" ]]; then
+    CREATE_BODY='{"records":[{"name":"'"$RECORD"'","type":"A","fields":{"ip":"'"$IP"'"}}]}'
+  else
+    CREATE_BODY='{"records":[{"name":"'"$RECORD"'","type":"AAAA","fields":{"ip":"'"$IP"'"}}]}'
+  fi
+
+  CREATE_RESP=$(apiRequest POST "/dns/$DOMAIN" "$CREATE_BODY")
+
+  if [ "$API_HTTP_STATUS" != "202" ]; then
+    logStatus "alert" "Failed to create record (HTTP $API_HTTP_STATUS): $CREATE_RESP"
+    exit 4
+  fi
+
+  TASK_ID=$(echo "$CREATE_RESP" | grep -o '"taskId":"[^"]*"' | head -1 | sed 's/"taskId":"//;s/"//')
+  if ! waitForTask "$TASK_ID"; then
+    logStatus "alert" "Task failed while creating record"
+    exit 4
+  fi
+
+  logStatus "notice" "Record created successfully"
+  exit 0
+fi
+
+CURRENT_VALUE=$(extractValue "$CURRENT_RECORD_JSON")
+
+if [ "$CURRENT_VALUE" = "$IP" ]; then
+  logStatus "notice" "Record up to date"
+  exit 0
+fi
+
+# Existing record differs — use the update endpoint (atomic, no delete risk)
+if [ "$VERBOSE" = "true" ]; then
+  printf 'Updating %s.%s %s from %s to %s\n' "$RECORD" "$DOMAIN" "$IP_TYPE" "$CURRENT_VALUE" "$IP" >&2
+fi
+
+if [[ "$IP_TYPE" == "A" ]]; then
+  UPDATE_BODY='{"currentRecord":{"name":"'"$RECORD"'","type":"A","value":"'"$CURRENT_VALUE"'"},"newRecord":{"name":"'"$RECORD"'","type":"A","fields":{"ip":"'"$IP"'"}}}'
+else
+  UPDATE_BODY='{"currentRecord":{"name":"'"$RECORD"'","type":"AAAA","value":"'"$CURRENT_VALUE"'"},"newRecord":{"name":"'"$RECORD"'","type":"AAAA","fields":{"ip":"'"$IP"'"}}}'
+fi
+
+UPDATE_RESP=$(apiRequest PUT "/dns/$DOMAIN" "$UPDATE_BODY")
+
+if [ "$API_HTTP_STATUS" != "202" ]; then
+  logStatus "alert" "Failed to update record (HTTP $API_HTTP_STATUS): $UPDATE_RESP"
+  exit 4
+fi
+
+TASK_ID=$(echo "$UPDATE_RESP" | grep -o '"taskId":"[^"]*"' | head -1 | sed 's/"taskId":"//;s/"//')
+if ! waitForTask "$TASK_ID"; then
+  logStatus "alert" "Task failed while updating record"
+  exit 4
+fi
+
+logStatus "notice" "Record updated successfully"
 
 # Woohoo! We're exiting cleanly
 exit 0
