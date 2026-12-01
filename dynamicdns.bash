@@ -246,8 +246,8 @@ function apiRequest {
         -H "Accept: application/json" \
         "$URL")
     fi
-    HTTP_STATUS="${RAW##*${SENTINEL}}"
-    RESPONSE="${RAW%${SENTINEL}*}"
+    HTTP_STATUS="${RAW##*"${SENTINEL}"}"
+    RESPONSE="${RAW%"${SENTINEL}"*}"
   elif [ "$POSTPROCESS" = "wget" ]; then
     # wget --server-response writes headers to stderr.
     # Run twice: once to capture headers (and status), once for the body.
@@ -529,7 +529,7 @@ if [ "$RECORD_NODOT" = "$DOMAIN_NODOT" ]; then
   RECORD="@"
 # If RECORD ends with ".$DOMAIN", strip the domain suffix to make it relative.
 elif [[ "$RECORD_NODOT" == *".$DOMAIN_NODOT" ]]; then
-  RECORD="${RECORD_NODOT%.$DOMAIN_NODOT}"
+  RECORD="${RECORD_NODOT%."$DOMAIN_NODOT"}"
   if [ "$VERBOSE" = "true" ]; then
     echo "RECORD was a FQDN — using relative name '$RECORD'" >&2
   fi
